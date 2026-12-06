@@ -9,6 +9,13 @@ from scipy.ndimage import gaussian_filter
 import metpy.calc as mpcalc
 from metpy.units import units
 
+try:
+    import cartopy.crs as ccrs
+    import cartopy.feature as cfeature
+    HAS_CARTOPY = True
+except Exception:
+    HAS_CARTOPY = False
+
 # نطاق المملكة والخليج
 LAT_MIN, LAT_MAX = 15.0, 33.0
 LON_MIN, LON_MAX = 34.0, 60.0
@@ -16,15 +23,24 @@ OUT_DIR = "docs/maps"
 
 THRESHOLDS = {
     "cape_active_jkg": 1000.0,
-    "cape_severe_jkg": 2500.0,
+    "cape_low_inhibit_jkg": 250.0,
     "cin_max_jkg": 50.0,
+    "cin_strong_inhibit_jkg": 150.0,
     "shear_0_6km_ms": 20.0,
+    "shear_weak_inhibit_ms": 10.0,
     "srh_0_3km_m2s2": 150.0,
     "pw_heavy_mm": 30.0,
+    "pw_dry_inhibit_mm": 15.0,
     "fog_spread_max_c": 2.5,
+    "fog_rh_min_pct": 85.0,
     "fog_wind_max_ms": 4.0,
+    "fog_wind_inhibit_ms": 6.0,
+    "fog_spread_inhibit_c": 5.0,
+    "fog_cape_inhibit_jkg": 250.0,
     "lapse_vertical_ckm": 7.0,
+    "lapse_stable_inhibit_ckm": 5.5,
     "gust_high_ms": 14.0,
+    "gust_calm_inhibit_ms": 7.0,
 }
 
 
@@ -62,6 +78,7 @@ def download_latest_gfs_grib2(dest_path):
             "var_HPBL": "on",
             "var_TMP": "on",
             "var_DPT": "on",
+            "var_RH": "on",
             "var_UGRD": "on",
             "var_VGRD": "on",
             "var_GUST": "on",
@@ -142,6 +159,12 @@ def parse_grib_fields(grib_path):
                 and np.isclose(float(da["heightAboveGround"].values), 2.0)
             ):
                 fields["d2m_k"] = arr
+            elif var_name == "r2" or (
+                var_name == "r"
+                and "heightAboveGround" in da.coords
+                and np.isclose(float(da["heightAboveGround"].values), 2.0)
+            ):
+                fields["rh2m"] = arr
             else:
                 fields[var_name] = arr
 
@@ -154,6 +177,13 @@ def parse_grib_fields(grib_path):
     t2m_c = fields["t2m_k"] - 273.15
     d2m_c = fields["d2m_k"] - 273.15
     spread_2m = t2m_c - d2m_c
+
+    if "rh2m" in fields:
+        rh2m = np.clip(fields["rh2m"], 0.0, 100.0)
+    else:
+        es = 6.112 * np.exp((17.67 * t2m_c) / (t2m_c + 243.5))
+        e = 6.112 * np.exp((17.67 * d2m_c) / (d2m_c + 243.5))
+        rh2m = np.clip(100.0 * (e / np.maximum(es, 1e-6)), 0.0, 100.0)
 
     u10 = fields["u10"]
     v10 = fields["v10"]
@@ -189,40 +219,123 @@ def parse_grib_fields(grib_path):
         "pwat_mm": pwat_mm,
         "conv_10m": conv_10m,
         "spread_2m": spread_2m,
+        "rh2m": rh2m,
         "w10": w10,
         "gust10": gust10,
         "lapse_850_500": lapse_850_500,
     }
 
 
-def render_map(lons, lats, field, mask, title, cbar_label, cmap, levels, contour_val, contour_label, out_path, meta_str):
-    fig, ax = plt.subplots(figsize=(12, 8.5), dpi=150)
-    field_s = gaussian_filter(np.nan_to_num(field, nan=0.0), sigma=0.8)
+def draw_geo_features(ax):
+    """إضافة السواحل والحدود والمدن المرجعية بوضوح."""
+    if HAS_CARTOPY:
+        ax.add_feature(cfeature.LAND.with_scale("50m"), facecolor="#f8fafc", edgecolor="none", zorder=0)
+        ax.add_feature(cfeature.OCEAN.with_scale("50m"), facecolor="#eff6ff", edgecolor="none", zorder=0)
+        ax.add_feature(cfeature.COASTLINE.with_scale("50m"), edgecolor="#0f172a", linewidth=1.4, zorder=4)
+        ax.add_feature(cfeature.BORDERS.with_scale("50m"), edgecolor="#334155", linestyle="-.", linewidth=1.0, zorder=4)
+        gl = ax.gridlines(draw_labels=True, linewidth=0.6, color="#475569", alpha=0.45, linestyle="--", zorder=5)
+        gl.top_labels = False
+        gl.right_labels = False
 
-    cf = ax.contourf(lons, lats, field_s, levels=levels, cmap=cmap, extend="both")
-    cbar = plt.colorbar(cf, ax=ax, shrink=0.86, pad=0.02)
-    cbar.set_label(cbar_label, fontsize=10)
+    cities = {
+        "Riyadh": (46.72, 24.71),
+        "Jeddah": (39.19, 21.54),
+        "Jubail": (49.66, 27.00),
+        "Dammam": (50.10, 26.43),
+        "Abha": (42.50, 18.22),
+        "Tabuk": (36.57, 28.38),
+        "Salalah": (54.09, 17.02),
+        "Muscat": (58.38, 23.59),
+        "Kuwait": (47.98, 29.38),
+        "Doha": (51.53, 25.29),
+    }
+    for name, (lon_c, lat_c) in cities.items():
+        if LON_MIN <= lon_c <= LON_MAX and LAT_MIN <= lat_c <= LAT_MAX:
+            ax.plot(lon_c, lat_c, marker="o", markersize=4.2, color="#0f172a", markerfacecolor="#ffffff", markeredgewidth=1.3, zorder=6)
+            ax.text(
+                lon_c + 0.25,
+                lat_c + 0.18,
+                name,
+                fontsize=7.8,
+                fontweight="bold",
+                color="#0f172a",
+                bbox=dict(boxstyle="round,pad=0.15", facecolor="#ffffff", edgecolor="none", alpha=0.75),
+                zorder=6,
+            )
 
-    if contour_val is not None:
+
+def render_phenomenon_map(
+    lons,
+    lats,
+    field,
+    active_zone,
+    support_mask,
+    inhibit_mask,
+    title,
+    cbar_label,
+    cmap,
+    levels,
+    contour_val,
+    contour_label,
+    out_path,
+    meta_str,
+    quiver_u=None,
+    quiver_v=None,
+):
+    """رسم موحد لأي ظاهرة: يبرز منطقة النشاط/الدعم ويوضح مناطق الإحباط/المنع دون صبغ كامل الخريطة."""
+    field_s = gaussian_filter(np.nan_to_num(field, nan=0.0), sigma=0.7)
+    plot_data = np.ma.masked_where(~active_zone, field_s)
+
+    kw = {"transform": ccrs.PlateCarree()} if HAS_CARTOPY else {}
+    if HAS_CARTOPY:
+        proj = ccrs.PlateCarree()
+        fig, ax = plt.subplots(figsize=(12, 8.5), dpi=160, subplot_kw={"projection": proj})
+        ax.set_extent([LON_MIN, LON_MAX, LAT_MIN, LAT_MAX], crs=proj)
+    else:
+        fig, ax = plt.subplots(figsize=(12, 8.5), dpi=160)
+        ax.set_xlim(LON_MIN, LON_MAX)
+        ax.set_ylim(LAT_MIN, LAT_MAX)
+        ax.set_xlabel("Longitude (°E)")
+        ax.set_ylabel("Latitude (°N)")
+        ax.grid(True, linestyle="--", alpha=0.35)
+
+    if np.any(active_zone):
+        cf = ax.contourf(lons, lats, plot_data, levels=levels, cmap=cmap, extend="both", zorder=1, **kw)
+        cbar = plt.colorbar(cf, ax=ax, shrink=0.86, pad=0.04)
+        cbar.set_label(cbar_label, fontsize=9.5)
+
+    # المعزّزات / الدعم الحرج
+    if support_mask is not None and np.any(support_mask):
+        ax.contourf(lons, lats, support_mask.astype(float), levels=[0.5, 1.5], colors=["#0284c7"], alpha=0.28, zorder=2, **kw)
+        ax.contour(lons, lats, support_mask.astype(float), levels=[0.5], colors=["#0369a1"], linewidths=1.8, zorder=3, **kw)
+
+    # المثبّطات / عوامل الإحباط أو المنع
+    if inhibit_mask is not None and np.any(inhibit_mask):
+        ax.contourf(lons, lats, inhibit_mask.astype(float), levels=[0.5, 1.5], colors="none", hatches=["xxx"], zorder=2, **kw)
+        ax.contour(lons, lats, inhibit_mask.astype(float), levels=[0.5], colors=["#dc2626"], linestyles="--", linewidths=1.1, alpha=0.75, zorder=3, **kw)
+
+    if contour_val is not None and np.any(active_zone):
         try:
-            cs = ax.contour(lons, lats, field_s, levels=[contour_val], colors="#111827", linewidths=1.8)
-            ax.clabel(cs, fmt=contour_label, fontsize=8.5)
+            cs = ax.contour(lons, lats, plot_data, levels=[contour_val], colors="#0f172a", linewidths=1.9, zorder=3, **kw)
+            ax.clabel(cs, fmt=contour_label, fontsize=8.2, inline=True)
         except Exception:
             pass
 
-    if mask is not None and np.any(mask):
-        ax.contourf(lons, lats, mask.astype(float), levels=[0.5, 1.5], colors="none", hatches=["///"])
-        ax.contour(lons, lats, mask.astype(float), levels=[0.5], colors="#dc2626", linewidths=1.6)
+    if quiver_u is not None and quiver_v is not None:
+        step = 6
+        lon_q, lat_q = np.meshgrid(lons[::step], lats[::step])
+        ax.quiver(lon_q, lat_q, quiver_u[::step, ::step], quiver_v[::step, ::step], color="#1e293b", alpha=0.5, scale=220, width=0.002, zorder=4, **kw)
 
-    ax.set_xlim(LON_MIN, LON_MAX)
-    ax.set_ylim(LAT_MIN, LAT_MAX)
-    ax.set_xlabel("Longitude (°E)")
-    ax.set_ylabel("Latitude (°N)")
-    ax.grid(True, linestyle="--", alpha=0.35)
-    ax.set_title(f"{title}\n{meta_str} | Hatched/Red = Critical Condition Met", fontsize=10.5, fontweight="bold")
+    draw_geo_features(ax)
+    ax.set_title(
+        f"{title}\n{meta_str} | Blue=Supporters/Active | Red Hatched (xxx)=Inhibitors/Suppression",
+        fontsize=9.6,
+        fontweight="bold",
+        pad=10,
+    )
 
     plt.tight_layout()
-    plt.savefig(out_path, dpi=150)
+    plt.savefig(out_path, dpi=160)
     plt.close(fig)
 
 
@@ -244,86 +357,117 @@ def main():
     lons, lats = d["lons"], d["lats"]
     meta_str = f"GFS 0.25° GRIB2 ({run_info}) | Updated: {ts_ast}"
 
-    mask_cape = (d["cape"] >= THRESHOLDS["cape_active_jkg"]) & (d["cin_abs"] <= THRESHOLDS["cin_max_jkg"])
-    render_map(
-        lons, lats, d["cape"], mask_cape,
-        title=f"GFS Surface CAPE (J/kg) & Low CIN (<= {THRESHOLDS['cin_max_jkg']:.0f} J/kg)",
-        cbar_label="CAPE (J/kg)",
+    # 1. الحمل الحراري النشط وانخفاض CIN (معزّزات vs مثبّطات)
+    cape_active_zone = (d["cape"] >= THRESHOLDS["cape_low_inhibit_jkg"]) & (d["cin_abs"] <= THRESHOLDS["cin_strong_inhibit_jkg"])
+    cape_support = (d["cape"] >= THRESHOLDS["cape_active_jkg"]) & (d["cin_abs"] <= THRESHOLDS["cin_max_jkg"])
+    cape_inhibit = (d["cin_abs"] > THRESHOLDS["cin_strong_inhibit_jkg"]) | (d["cape"] < THRESHOLDS["cape_low_inhibit_jkg"])
+    render_phenomenon_map(
+        lons, lats, d["cape"], cape_active_zone, cape_support, cape_inhibit,
+        title="CAPE & CIN: Supporters (CAPE>=1000, CIN<=50) vs Inhibitors (CIN>150 or CAPE<250)",
+        cbar_label="CAPE (J/kg) [Active/Low-CIN Zone]",
         cmap="YlOrRd",
-        levels=np.linspace(0, 3200, 17),
+        levels=np.linspace(250, 3200, 13),
         contour_val=THRESHOLDS["cape_active_jkg"],
         contour_label="CAPE %g",
         out_path=f"{OUT_DIR}/cape_cin.png",
         meta_str=meta_str,
     )
 
-    mask_shear = (
+    # 2. قص الرياح ودوامية العواصف (معزّزات vs مثبّطات)
+    shear_active_zone = (d["shear_0_6km"] >= THRESHOLDS["shear_weak_inhibit_ms"]) & (d["cape"] >= THRESHOLDS["cape_low_inhibit_jkg"])
+    shear_support = (
         (d["shear_0_6km"] >= THRESHOLDS["shear_0_6km_ms"])
         & (d["cape"] >= THRESHOLDS["cape_active_jkg"])
         & (d["srh_0_3km"] >= THRESHOLDS["srh_0_3km_m2s2"])
     )
-    render_map(
-        lons, lats, d["shear_0_6km"], mask_shear,
-        title="0-6 km Bulk Shear (m/s) | Critical: Shear>=20, CAPE>=1000, 0-3km SRH>=150",
+    shear_inhibit = (d["shear_0_6km"] < THRESHOLDS["shear_weak_inhibit_ms"]) | (d["cape"] < THRESHOLDS["cape_low_inhibit_jkg"])
+    render_phenomenon_map(
+        lons, lats, d["shear_0_6km"], shear_active_zone, shear_support, shear_inhibit,
+        title="0-6km Shear & SRH: Supporters (Shear>=20, CAPE>=1000, SRH>=150) vs Inhibitors (Shear<10 or CAPE<250)",
         cbar_label="0-6 km Wind Shear (m/s)",
         cmap="PuBu",
-        levels=np.linspace(0, 36, 19),
+        levels=np.linspace(10, 36, 14),
         contour_val=THRESHOLDS["shear_0_6km_ms"],
         contour_label="Shear %g m/s",
         out_path=f"{OUT_DIR}/shear_storm.png",
         meta_str=meta_str,
     )
 
-    mask_moisture = (d["pwat_mm"] >= THRESHOLDS["pw_heavy_mm"]) & (d["conv_10m"] > 0.0)
-    render_map(
-        lons, lats, d["pwat_mm"], mask_moisture,
-        title="Precipitable Water PWAT (mm) + Surface Convergence > 0",
-        cbar_label="PWAT (mm)",
+    # 3. الماء القابل للتساقط وتقارب الرياح (معزّزات vs مثبّطات)
+    pw_active_zone = (d["pwat_mm"] >= THRESHOLDS["pw_dry_inhibit_mm"]) & (d["conv_10m"] > 0.0)
+    pw_support = (d["pwat_mm"] >= THRESHOLDS["pw_heavy_mm"]) & (d["conv_10m"] > 0.0)
+    pw_inhibit = (d["pwat_mm"] < THRESHOLDS["pw_dry_inhibit_mm"]) | (d["conv_10m"] <= 0.0)
+    render_phenomenon_map(
+        lons, lats, d["pwat_mm"], pw_active_zone, pw_support, pw_inhibit,
+        title="PWAT & Convergence: Supporters (PWAT>=30mm, Conv>0) vs Inhibitors (PWAT<15mm or Conv<=0)",
+        cbar_label="PWAT (mm) [Moist + Convergent]",
         cmap="BuGn",
-        levels=np.linspace(5, 65, 13),
+        levels=np.linspace(15, 65, 11),
         contour_val=THRESHOLDS["pw_heavy_mm"],
         contour_label="PWAT %g mm",
         out_path=f"{OUT_DIR}/pw_moisture.png",
         meta_str=meta_str,
     )
 
-    mask_fog = (d["spread_2m"] <= THRESHOLDS["fog_spread_max_c"]) & (d["w10"] <= THRESHOLDS["fog_wind_max_ms"])
-    render_map(
-        lons, lats, d["spread_2m"], mask_fog,
-        title=f"Dew Point Depression T-Td (°C) | Fog Zone: Spread <= {THRESHOLDS['fog_spread_max_c']}°C & Wind <= {THRESHOLDS['fog_wind_max_ms']} m/s",
-        cbar_label="T - Td (°C)",
-        cmap="coolwarm_r",
-        levels=np.linspace(0, 20, 11),
+    # 4. الضباب السطحي (معزّزات vs مثبّطات)
+    fog_active_zone = (d["spread_2m"] <= 3.5) & (d["rh2m"] >= 80.0) & (d["w10"] <= 5.0)
+    fog_support = (
+        (d["spread_2m"] <= THRESHOLDS["fog_spread_max_c"])
+        & (d["rh2m"] >= THRESHOLDS["fog_rh_min_pct"])
+        & (d["w10"] <= THRESHOLDS["fog_wind_max_ms"])
+        & (d["cape"] < THRESHOLDS["fog_cape_inhibit_jkg"])
+    )
+    fog_inhibit = (
+        (d["w10"] >= THRESHOLDS["fog_wind_inhibit_ms"])
+        | (d["spread_2m"] >= THRESHOLDS["fog_spread_inhibit_c"])
+        | (d["cape"] >= THRESHOLDS["fog_cape_inhibit_jkg"])
+    )
+    render_phenomenon_map(
+        lons, lats, d["spread_2m"], fog_active_zone, fog_support, fog_inhibit,
+        title="Fog Potential: Supporters (T-Td<=2.5°C, RH>=85%, Wind<=4m/s) vs Inhibitors (Wind>=6m/s, T-Td>=5°C, CAPE>=250)",
+        cbar_label="T - Td (°C) [Fog Candidate Zone]",
+        cmap="Blues_r",
+        levels=np.linspace(0.0, 3.5, 8),
         contour_val=THRESHOLDS["fog_spread_max_c"],
         contour_label="Spread %g°C",
         out_path=f"{OUT_DIR}/fog_potential.png",
         meta_str=meta_str,
+        quiver_u=d["u10"],
+        quiver_v=d["v10"],
     )
 
-    mask_lapse = (d["lapse_850_500"] >= THRESHOLDS["lapse_vertical_ckm"]) & (d["cape"] > 250.0)
-    render_map(
-        lons, lats, d["lapse_850_500"], mask_lapse,
-        title="Vertical/Convective Lapse Rate 850-500 hPa (°C/km) [Vertical Instability]",
+    # 5. عدم الاستقرار الرأسي 850-500 hPa (معزّزات vs مثبّطات)
+    lapse_active_zone = (d["lapse_850_500"] >= THRESHOLDS["lapse_stable_inhibit_ckm"]) & (d["cape"] > 100.0)
+    lapse_support = (d["lapse_850_500"] >= THRESHOLDS["lapse_vertical_ckm"]) & (d["cape"] > 250.0)
+    lapse_inhibit = (d["lapse_850_500"] < THRESHOLDS["lapse_stable_inhibit_ckm"]) | (d["cape"] <= 100.0)
+    render_phenomenon_map(
+        lons, lats, d["lapse_850_500"], lapse_active_zone, lapse_support, lapse_inhibit,
+        title="Lapse Rate 850-500hPa: Supporters (LR>=7.0°C/km, CAPE>250) vs Inhibitors (LR<5.5°C/km or CAPE<=100)",
         cbar_label="Lapse Rate (°C/km)",
         cmap="Oranges",
-        levels=np.linspace(3, 10, 15),
+        levels=np.linspace(5.5, 10.0, 10),
         contour_val=THRESHOLDS["lapse_vertical_ckm"],
         contour_label="7.0 °C/km",
         out_path=f"{OUT_DIR}/lapse_vertical.png",
         meta_str=meta_str,
     )
 
-    mask_gust = d["gust10"] >= THRESHOLDS["gust_high_ms"]
-    render_map(
-        lons, lats, d["gust10"], mask_gust,
-        title=f"Surface Wind Gusts (m/s) | High Gust / Dust Threshold >= {THRESHOLDS['gust_high_ms']} m/s",
-        cbar_label="Wind Gusts (m/s)",
+    # 6. هبات الرياح والغبار المثار (معزّزات vs مثبّطات)
+    gust_active_zone = d["gust10"] >= THRESHOLDS["gust_calm_inhibit_ms"]
+    gust_support = d["gust10"] >= THRESHOLDS["gust_high_ms"]
+    gust_inhibit = d["gust10"] < THRESHOLDS["gust_calm_inhibit_ms"]
+    render_phenomenon_map(
+        lons, lats, d["gust10"], gust_active_zone, gust_support, gust_inhibit,
+        title="Wind Gusts & Dust: Supporters/High Gusts (>=14 m/s) vs Calm/Inhibitors (<7 m/s)",
+        cbar_label="Surface Wind Gusts (m/s)",
         cmap="YlGnBu",
-        levels=np.linspace(0, 28, 15),
+        levels=np.linspace(7, 28, 12),
         contour_val=THRESHOLDS["gust_high_ms"],
         contour_label="Gust %g m/s",
         out_path=f"{OUT_DIR}/wind_gusts.png",
         meta_str=meta_str,
+        quiver_u=d["u10"],
+        quiver_v=d["v10"],
     )
 
 
