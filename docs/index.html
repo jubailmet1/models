@@ -1,1 +1,166 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>خرائط المؤشرات والعتبات الحرجة - المملكة والخليج (UTC+3)</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      font-family: Tahoma, Arial, sans-serif;
+      background: #0f172a;
+      color: #f8fafc;
+    }
+    header {
+      padding: 14px 20px;
+      background: #1e293b;
+      border-bottom: 1px solid #334155;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 1.15rem;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+    select, button {
+      background: #0f172a;
+      color: #f8fafc;
+      border: 1px solid #475569;
+      padding: 8px 12px;
+      border-radius: 8px;
+      font-size: 0.95rem;
+      cursor: pointer;
+    }
+    button.active, button:hover, select:hover {
+      border-color: #38bdf8;
+      background: #172554;
+    }
+    main {
+      max-width: 1250px;
+      margin: 18px auto;
+      padding: 0 16px 28px;
+    }
+    .info-bar {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 10px;
+      padding: 12px 16px;
+      margin-bottom: 14px;
+      line-height: 1.6;
+      font-size: 0.95rem;
+    }
+    .map-frame {
+      background: #020617;
+      border: 1px solid #334155;
+      border-radius: 12px;
+      padding: 12px;
+      text-align: center;
+    }
+    .map-frame img {
+      width: 100%;
+      max-height: 76vh;
+      object-fit: contain;
+      border-radius: 8px;
+      background: #ffffff;
+    }
+    .status-note {
+      margin-top: 10px;
+      color: #94a3b8;
+      font-size: 0.88rem;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>خرائط المؤشرات والعتبات الحرجة — المملكة والخليج (UTC+3)</h1>
+    <div class="controls">
+      <label for="mapSelect">اختر الخريطة:</label>
+      <select id="mapSelect" onchange="changeMap(this.value)">
+        <option value="maps/cape_cin.png" data-desc="الحمل الحراري النشط (CAPE >= 1000 J/kg) مع انخفاض الكبح (CIN <= 50 J/kg) — نطاق 15°N–33°N، 34°E–60°E بتوقيت UTC+3.">
+          1. الحمل الحراري النشط وانخفاض CIN
+        </option>
+        <option value="maps/shear_storm.png" data-desc="قص الرياح 0–6 كم (>= 20 m/s) مع CAPE >= 1000 ودوامية نسبية 0–3 كم (SRH >= 150 m²/s²) للعواصف المنظمة والشديدة.">
+          2. قص الرياح 0–6 كم ودوامية العواصف (SRH)
+        </option>
+        <option value="maps/pw_moisture.png" data-desc="الماء القابل للتساقط الحقيقي (PWAT >= 30 mm) مع تقارب الرياح السطحية لدعم الهطول الغزير.">
+          3. الماء القابل للتساقط (PWAT) وتقارب الرياح
+        </option>
+        <option value="maps/fog_potential.png" data-desc="ملاءمة الضباب السطحي عند فرق الحرارة ونقطة الندى (T - Td <= 2.5°C) ورياح سطحية خفيفة (<= 4 m/s).">
+          4. ملاءمة الضباب السطحي (T - Td والرياح)
+        </option>
+        <option value="maps/lapse_vertical.png" data-desc="معدل التناقص الحراري الرأسي بين 850 و500 hPa (>= 7.0°C/km) لمتابعة عدم الاستقرار الرأسي.">
+          5. عدم الاستقرار الرأسي (Lapse Rate 850–500 hPa)
+        </option>
+        <option value="maps/wind_gusts.png" data-desc="هبات الرياح السطحية ومؤشر نشاط الرياح والغبار المثار (>= 14 m/s).">
+          6. هبات الرياح السطحية والغبار المثار
+        </option>
+      </select>
+      <button type="button" onclick="prevMap()">السابق</button>
+      <button type="button" onclick="nextMap()">التالي</button>
+      <button type="button" onclick="reloadCurrentMap()">تحديث الصورة</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="info-bar" id="mapDescription">
+      الحمل الحراري النشط (CAPE >= 1000 J/kg) مع انخفاض الكبح (CIN <= 50 J/kg) — نطاق 15°N–33°N، 34°E–60°E بتوقيت UTC+3.
+    </div>
+    <div class="map-frame">
+      <img id="mapImage" src="maps/cape_cin.png" alt="خريطة الطقس" onerror="handleImageError()" />
+      <div class="status-note" id="statusNote">
+        التوقيت المحلي المعتمد: UTC+3 | المصدر: GFS 0.25° GRIB2 (NOAA NOMADS)
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const selectEl = document.getElementById("mapSelect");
+    const imgEl = document.getElementById("mapImage");
+    const descEl = document.getElementById("mapDescription");
+    const statusEl = document.getElementById("statusNote");
+
+    function updateDescription() {
+      const opt = selectEl.options[selectEl.selectedIndex];
+      descEl.textContent = opt.getAttribute("data-desc") || "";
+    }
+
+    function changeMap(src) {
+      updateDescription();
+      const cacheBust = "?t=" + Date.now();
+      imgEl.src = src + cacheBust;
+      statusEl.textContent = "تم تحميل الخريطة: " + src + " | التوقيت: UTC+3";
+    }
+
+    function prevMap() {
+      selectEl.selectedIndex = (selectEl.selectedIndex - 1 + selectEl.options.length) % selectEl.options.length;
+      changeMap(selectEl.value);
+    }
+
+    function nextMap() {
+      selectEl.selectedIndex = (selectEl.selectedIndex + 1) % selectEl.options.length;
+      changeMap(selectEl.value);
+    }
+
+    function reloadCurrentMap() {
+      changeMap(selectEl.value);
+    }
+
+    function handleImageError() {
+      statusEl.textContent = "تنبيه: تعذر العثور على صورة الخريطة في المسار " + selectEl.value + " — تأكد من تشغيل Workflow لإنشاء ملفات docs/maps/*.png";
+    }
+  </script>
+</body>
+</html>
 
