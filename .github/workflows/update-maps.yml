@@ -15,6 +15,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install system GRIB2 library (ecCodes)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libeccodes-dev libeccodes-tools
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -25,7 +30,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Generate weather threshold maps
+      - name: Generate weather threshold maps from GFS GRIB2
         run: python scripts/generate_maps.py
 
       - name: Commit and push updated maps
@@ -33,5 +38,5 @@ jobs:
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
           git add public/maps/*.png
-          git diff --staged --quiet || git commit -m "chore: update weather threshold maps"
+          git diff --staged --quiet || git commit -m "chore: update GFS GRIB2 weather threshold maps"
           git push
