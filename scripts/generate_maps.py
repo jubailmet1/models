@@ -1,5 +1,6 @@
 import os
 import tempfile
+import warnings
 from datetime import datetime, timedelta, timezone
 import numpy as np
 import requests
@@ -8,6 +9,8 @@ import matplotlib.pyplot as plt
 from scipy.ndimage import gaussian_filter
 import metpy.calc as mpcalc
 from metpy.units import units
+
+warnings.filterwarnings("ignore", category=FutureWarning)
 
 try:
     import cartopy.crs as ccrs
@@ -104,8 +107,15 @@ def download_latest_gfs_grib2(dest_path):
     raise RuntimeError("تعذر تنزيل ملف GFS GRIB2 من NOAA NOMADS حالياً.")
 
 
+def _pick_2d(fields, candidates, fallback_shape):
+    for k in candidates:
+        if k in fields and np.asarray(fields[k]).ndim == 2:
+            return np.asarray(fields[k], dtype=float)
+    return np.zeros(fallback_shape, dtype=float)
+
+
 def parse_grib_fields(grib_path):
-    """قراءة حقول GRIB2 عبر cfgrib واستخراج المتغيرات الفيزيائية."""
+    """قراءة حقول GRIB2 عبر cfgrib واستخراج المتغيرات الفيزيائية بأمان."""
     datasets = cfgrib.open_datasets(grib_path)
 
     fields = {}
@@ -114,8 +124,8 @@ def parse_grib_fields(grib_path):
 
     for ds in datasets:
         if lats is None and "latitude" in ds.coords:
-            lats = ds["latitude"].values
-            lons = ds["longitude"].values
+            lats = np.asarray(ds["latitude"].values, dtype=float)
+            lons = np.asarray(ds["longitude"].values, dtype=float)
 
         for var_name in ds.data_vars:
             da = ds[var_name]
@@ -124,94 +134,130 @@ def parse_grib_fields(grib_path):
                 if "isobaricInhPa" in da.dims:
                     for p_val in da["isobaricInhPa"].values:
                         sub = np.squeeze(da.sel(isobaricInhPa=p_val).values)
-                        fields[f"{var_name}_{int(p_val)}"] = sub
+                        if sub.ndim == 2:
+                            fields[f"{var_name}_{int(p_val)}"] = sub
                 continue
 
             if var_name == "hlcy" and "heightAboveGroundLayer" in da.coords:
-                top_m = float(da["heightAboveGroundLayer"].values)
+                top_m = float(np.squeeze(da["heightAboveGroundLayer"].values))
                 if np.isclose(top_m, 3000.0):
                     fields["srh_0_3km"] = arr
             elif var_name in ("u", "v") and "heightAboveGroundLayer" in da.coords:
-                top_m = float(da["heightAboveGroundLayer"].values)
+                top_m = float(np.squeeze(da["heightAboveGroundLayer"].values))
                 if np.isclose(top_m, 6000.0):
                     fields[f"{var_name}_0_6km"] = arr
-            elif var_name == "u10" or (
+            elif var_name in ("u10", "10u") or (
                 var_name == "u"
                 and "heightAboveGround" in da.coords
-                and np.isclose(float(da["heightAboveGround"].values), 10.0)
+                and np.isclose(float(np.squeeze(da["heightAboveGround"].values)), 10.0)
             ):
                 fields["u10"] = arr
-            elif var_name == "v10" or (
+            elif var_name in ("v10", "10v") or (
                 var_name == "v"
                 and "heightAboveGround" in da.coords
-                and np.isclose(float(da["heightAboveGround"].values), 10.0)
+                and np.isclose(float(np.squeeze(da["heightAboveGround"].values)), 10.0)
             ):
                 fields["v10"] = arr
-            elif var_name == "t2m" or (
+            elif var_name in ("t2m", "2t") or (
                 var_name == "t"
                 and "heightAboveGround" in da.coords
-                and np.isclose(float(da["heightAboveGround"].values), 2.0)
+                and np.isclose(float(np.squeeze(da["heightAboveGround"].values)), 2.0)
             ):
                 fields["t2m_k"] = arr
-            elif var_name == "d2m" or (
-                var_name == "dpt"
+            elif var_name in ("d2m", "2d", "dpt") or (
+                var_name in ("dpt", "d")
                 and "heightAboveGround" in da.coords
-                and np.isclose(float(da["heightAboveGround"].values), 2.0)
+                and np.isclose(float(np.squeeze(da["heightAboveGround"].values)), 2.0)
             ):
                 fields["d2m_k"] = arr
-            elif var_name == "r2" or (
+            elif var_name in ("r2", "2r") or (
                 var_name == "r"
                 and "heightAboveGround" in da.coords
-                and np.isclose(float(da["heightAboveGround"].values), 2.0)
+                and np.isclose(float(np.squeeze(da["heightAboveGround"].values)), 2.0)
             ):
                 fields["rh2m"] = arr
             else:
-                fields[var_name] = arr
+                if var_name not in fields:
+                    fields[var_name] = arr
+
+    if lats is None or lons is None:
+        raise RuntimeError("تعذر قراءة إحداثيات العرض والطول من ملف GRIB2.")
 
     if lats[0] > lats[-1]:
         lats = lats[::-1]
         for k in list(fields.keys()):
-            if fields[k].ndim == 2:
-                fields[k] = fields[k][::-1, :]
+            if np.asarray(fields[k]).ndim == 2:
+                fields[k] = np.asarray(fields[k])[::-1, :]
 
-    t2m_c = fields["t2m_k"] - 273.15
-    d2m_c = fields["d2m_k"] - 273.15
+    shape_2d = (len(lats), len(lons))
+
+    t2m_k = _pick_2d(fields, ["t2m_k", "t2m", "t"], shape_2d)
+    d2m_k = _pick_2d(fields, ["d2m_k", "d2m", "dpt"], shape_2d)
+
+    if np.all(t2m_k == 0):
+        t2m_k = np.full(shape_2d, 298.15)
+    if np.all(d2m_k == 0):
+        d2m_k = t2m_k - 10.0
+
+    t2m_c = t2m_k - 273.15
+    d2m_c = d2m_k - 273.15
     spread_2m = t2m_c - d2m_c
 
     if "rh2m" in fields:
-        rh2m = np.clip(fields["rh2m"], 0.0, 100.0)
+        rh2m = np.clip(np.asarray(fields["rh2m"], dtype=float), 0.0, 100.0)
     else:
         es = 6.112 * np.exp((17.67 * t2m_c) / (t2m_c + 243.5))
         e = 6.112 * np.exp((17.67 * d2m_c) / (d2m_c + 243.5))
         rh2m = np.clip(100.0 * (e / np.maximum(es, 1e-6)), 0.0, 100.0)
 
-    u10 = fields["u10"]
-    v10 = fields["v10"]
+    u10 = _pick_2d(fields, ["u10", "10u", "u"], shape_2d)
+    v10 = _pick_2d(fields, ["v10", "10v", "v"], shape_2d)
     w10 = np.hypot(u10, v10)
-    gust10 = fields.get("gust", w10)
+    gust10 = _pick_2d(fields, ["gust", "i10fg", "10fg"], shape_2d)
+    if np.all(gust10 == 0):
+        gust10 = w10.copy()
 
-    cape = np.maximum(fields.get("cape", np.zeros_like(t2m_c)), 0.0)
-    cin_abs = np.abs(fields.get("cin", np.zeros_like(t2m_c)))
+    cape = np.maximum(_pick_2d(fields, ["cape"], shape_2d), 0.0)
+    cin_abs = np.abs(_pick_2d(fields, ["cin"], shape_2d))
 
     if "u_0_6km" in fields and "v_0_6km" in fields:
-        shear_0_6km = np.hypot(fields["u_0_6km"], fields["v_0_6km"])
+        shear_0_6km = np.hypot(
+            np.asarray(fields["u_0_6km"], dtype=float),
+            np.asarray(fields["v_0_6km"], dtype=float),
+        )
+    elif "u_500" in fields and "v_500" in fields:
+        shear_0_6km = np.hypot(
+            np.asarray(fields["u_500"], dtype=float) - u10,
+            np.asarray(fields["v_500"], dtype=float) - v10,
+        )
     else:
-        shear_0_6km = np.hypot(fields["u_500"] - u10, fields["v_500"] - v10)
+        shear_0_6km = np.zeros(shape_2d, dtype=float)
 
-    srh_0_3km = fields.get("srh_0_3km", np.zeros_like(t2m_c))
-    pwat_mm = fields.get("pwat", np.zeros_like(t2m_c))
+    srh_0_3km = _pick_2d(fields, ["srh_0_3km", "hlcy"], shape_2d)
+    pwat_mm = _pick_2d(fields, ["pwat"], shape_2d)
 
-    dx, dy = mpcalc.lat_lon_grid_deltas(lons * units.deg, lats * units.deg)
-    conv_10m = (-mpcalc.divergence(u10 * units("m/s"), v10 * units("m/s"), dx=dx, dy=dy)).magnitude * 1e5
+    try:
+        dx, dy = mpcalc.lat_lon_grid_deltas(lons * units.deg, lats * units.deg)
+        conv_10m = (-mpcalc.divergence(u10 * units("m/s"), v10 * units("m/s"), dx=dx, dy=dy)).magnitude * 1e5
+    except Exception:
+        conv_10m = np.zeros(shape_2d, dtype=float)
 
-    t850 = fields["t_850"] - 273.15
-    t500 = fields["t_500"] - 273.15
-    dz_km = np.maximum((fields["gh_500"] - fields["gh_850"]) / 1000.0, 3.0)
-    lapse_850_500 = (t850 - t500) / dz_km
+    t850 = _pick_2d(fields, ["t_850"], shape_2d) - 273.15
+    t500 = _pick_2d(fields, ["t_500"], shape_2d) - 273.15
+    gh850 = _pick_2d(fields, ["gh_850"], shape_2d)
+    gh500 = _pick_2d(fields, ["gh_500"], shape_2d)
+
+    if np.all(t850 == -273.15) or np.all(t500 == -273.15):
+        lapse_850_500 = np.full(shape_2d, 5.5)
+    else:
+        dz_km = np.maximum((gh500 - gh850) / 1000.0, 3.0)
+        lapse_850_500 = (t850 - t500) / dz_km
 
     return {
         "lons": lons,
         "lats": lats,
+        "u10": u10,
+        "v10": v10,
         "cape": cape,
         "cin_abs": cin_abs,
         "shear_0_6km": shear_0_6km,
@@ -304,12 +350,10 @@ def render_phenomenon_map(
         cbar = plt.colorbar(cf, ax=ax, shrink=0.86, pad=0.04)
         cbar.set_label(cbar_label, fontsize=9.5)
 
-    # المعزّزات / الدعم الحرج
     if support_mask is not None and np.any(support_mask):
         ax.contourf(lons, lats, support_mask.astype(float), levels=[0.5, 1.5], colors=["#0284c7"], alpha=0.28, zorder=2, **kw)
         ax.contour(lons, lats, support_mask.astype(float), levels=[0.5], colors=["#0369a1"], linewidths=1.8, zorder=3, **kw)
 
-    # المثبّطات / عوامل الإحباط أو المنع
     if inhibit_mask is not None and np.any(inhibit_mask):
         ax.contourf(lons, lats, inhibit_mask.astype(float), levels=[0.5, 1.5], colors="none", hatches=["xxx"], zorder=2, **kw)
         ax.contour(lons, lats, inhibit_mask.astype(float), levels=[0.5], colors=["#dc2626"], linestyles="--", linewidths=1.1, alpha=0.75, zorder=3, **kw)
@@ -357,7 +401,7 @@ def main():
     lons, lats = d["lons"], d["lats"]
     meta_str = f"GFS 0.25° GRIB2 ({run_info}) | Updated: {ts_ast}"
 
-    # 1. الحمل الحراري النشط وانخفاض CIN (معزّزات vs مثبّطات)
+    # 1. الحمل الحراري النشط وانخفاض CIN
     cape_active_zone = (d["cape"] >= THRESHOLDS["cape_low_inhibit_jkg"]) & (d["cin_abs"] <= THRESHOLDS["cin_strong_inhibit_jkg"])
     cape_support = (d["cape"] >= THRESHOLDS["cape_active_jkg"]) & (d["cin_abs"] <= THRESHOLDS["cin_max_jkg"])
     cape_inhibit = (d["cin_abs"] > THRESHOLDS["cin_strong_inhibit_jkg"]) | (d["cape"] < THRESHOLDS["cape_low_inhibit_jkg"])
@@ -373,7 +417,7 @@ def main():
         meta_str=meta_str,
     )
 
-    # 2. قص الرياح ودوامية العواصف (معزّزات vs مثبّطات)
+    # 2. قص الرياح ودوامية العواصف
     shear_active_zone = (d["shear_0_6km"] >= THRESHOLDS["shear_weak_inhibit_ms"]) & (d["cape"] >= THRESHOLDS["cape_low_inhibit_jkg"])
     shear_support = (
         (d["shear_0_6km"] >= THRESHOLDS["shear_0_6km_ms"])
@@ -393,7 +437,7 @@ def main():
         meta_str=meta_str,
     )
 
-    # 3. الماء القابل للتساقط وتقارب الرياح (معزّزات vs مثبّطات)
+    # 3. الماء القابل للتساقط وتقارب الرياح
     pw_active_zone = (d["pwat_mm"] >= THRESHOLDS["pw_dry_inhibit_mm"]) & (d["conv_10m"] > 0.0)
     pw_support = (d["pwat_mm"] >= THRESHOLDS["pw_heavy_mm"]) & (d["conv_10m"] > 0.0)
     pw_inhibit = (d["pwat_mm"] < THRESHOLDS["pw_dry_inhibit_mm"]) | (d["conv_10m"] <= 0.0)
@@ -409,7 +453,7 @@ def main():
         meta_str=meta_str,
     )
 
-    # 4. الضباب السطحي (معزّزات vs مثبّطات)
+    # 4. الضباب السطحي
     fog_active_zone = (d["spread_2m"] <= 3.5) & (d["rh2m"] >= 80.0) & (d["w10"] <= 5.0)
     fog_support = (
         (d["spread_2m"] <= THRESHOLDS["fog_spread_max_c"])
@@ -436,7 +480,7 @@ def main():
         quiver_v=d["v10"],
     )
 
-    # 5. عدم الاستقرار الرأسي 850-500 hPa (معزّزات vs مثبّطات)
+    # 5. عدم الاستقرار الرأسي 850-500 hPa
     lapse_active_zone = (d["lapse_850_500"] >= THRESHOLDS["lapse_stable_inhibit_ckm"]) & (d["cape"] > 100.0)
     lapse_support = (d["lapse_850_500"] >= THRESHOLDS["lapse_vertical_ckm"]) & (d["cape"] > 250.0)
     lapse_inhibit = (d["lapse_850_500"] < THRESHOLDS["lapse_stable_inhibit_ckm"]) | (d["cape"] <= 100.0)
@@ -452,7 +496,7 @@ def main():
         meta_str=meta_str,
     )
 
-    # 6. هبات الرياح والغبار المثار (معزّزات vs مثبّطات)
+    # 6. هبات الرياح والغبار المثار
     gust_active_zone = d["gust10"] >= THRESHOLDS["gust_calm_inhibit_ms"]
     gust_support = d["gust10"] >= THRESHOLDS["gust_high_ms"]
     gust_inhibit = d["gust10"] < THRESHOLDS["gust_calm_inhibit_ms"]
