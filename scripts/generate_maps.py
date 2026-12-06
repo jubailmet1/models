@@ -12,18 +12,19 @@ from metpy.units import units
 # نطاق المملكة والخليج
 LAT_MIN, LAT_MAX = 15.0, 33.0
 LON_MIN, LON_MAX = 34.0, 60.0
+OUT_DIR = "docs/maps"
 
 THRESHOLDS = {
-    "cape_active_jkg": 1000.0,       # J/kg (حمل حراري نشط)
-    "cape_severe_jkg": 2500.0,       # J/kg (عواصف شديدة)
-    "cin_max_jkg": 50.0,             # J/kg (حد الكبح المنخفض)
-    "shear_0_6km_ms": 20.0,          # m/s  (قص رياح 0-6 كم)
-    "srh_0_3km_m2s2": 150.0,         # m²/s² (دوامية نسبية للعاصفة 0-3 كم)
-    "pw_heavy_mm": 30.0,             # mm   (الماء القابل للتساقط الحقيقي PWAT)
-    "fog_spread_max_c": 2.5,         # °C   (T2m - Td2m <= 2.5°C)
-    "fog_wind_max_ms": 4.0,          # m/s  (رياح سطحية خفيفة <= 4 m/s)
-    "lapse_vertical_ckm": 7.0,       # °C/km (معدل التناقص الرأسي 850-500 hPa)
-    "gust_high_ms": 14.0,            # m/s  (هبات رياح سطحية نشطة)
+    "cape_active_jkg": 1000.0,
+    "cape_severe_jkg": 2500.0,
+    "cin_max_jkg": 50.0,
+    "shear_0_6km_ms": 20.0,
+    "srh_0_3km_m2s2": 150.0,
+    "pw_heavy_mm": 30.0,
+    "fog_spread_max_c": 2.5,
+    "fog_wind_max_ms": 4.0,
+    "lapse_vertical_ckm": 7.0,
+    "gust_high_ms": 14.0,
 }
 
 
@@ -32,7 +33,6 @@ def download_latest_gfs_grib2(dest_path):
     now_utc = datetime.now(timezone.utc)
     cycles = [18, 12, 6, 0]
 
-    # تجربة اليوم الحالي واليوم السابق لاختيار أحدث دورة متاحة على الخادم
     candidate_runs = []
     for day_offset in [0, 1]:
         dt = now_utc - timedelta(days=day_offset)
@@ -40,7 +40,6 @@ def download_latest_gfs_grib2(dest_path):
         for cyc in cycles:
             run_dt = datetime(dt.year, dt.month, dt.day, cyc, tzinfo=timezone.utc)
             if run_dt <= now_utc - timedelta(hours=3):
-                # اختيار أقرب ساعة تنبؤ (f000 إلى f009)
                 fhr = int(round((now_utc - run_dt).total_seconds() / 3600.0))
                 fhr = max(0, min(fhr, 12))
                 candidate_runs.append((date_str, f"{cyc:02d}", f"{fhr:03d}"))
@@ -56,7 +55,6 @@ def download_latest_gfs_grib2(dest_path):
             "rightlon": str(LON_MAX),
             "toplat": str(LAT_MAX),
             "bottomlat": str(LAT_MIN),
-            # المتغيرات المطلوبة
             "var_CAPE": "on",
             "var_CIN": "on",
             "var_PWAT": "on",
@@ -68,7 +66,6 @@ def download_latest_gfs_grib2(dest_path):
             "var_VGRD": "on",
             "var_GUST": "on",
             "var_HGT": "on",
-            # المستويات المطلوبة
             "lev_surface": "on",
             "lev_2_m_above_ground": "on",
             "lev_10_m_above_ground": "on",
@@ -91,7 +88,7 @@ def download_latest_gfs_grib2(dest_path):
 
 
 def parse_grib_fields(grib_path):
-    """قراءة حقول GRIB2 عبر cfgrib واستخراج المتغيرات الفيزيائية بدقة."""
+    """قراءة حقول GRIB2 عبر cfgrib واستخراج المتغيرات الفيزيائية."""
     datasets = cfgrib.open_datasets(grib_path)
 
     fields = {}
@@ -107,14 +104,12 @@ def parse_grib_fields(grib_path):
             da = ds[var_name]
             arr = np.squeeze(da.values)
             if arr.ndim != 2:
-                # التعامل مع متغيرات مستويات الضغط (850 و 500 hPa)
                 if "isobaricInhPa" in da.dims:
                     for p_val in da["isobaricInhPa"].values:
                         sub = np.squeeze(da.sel(isobaricInhPa=p_val).values)
                         fields[f"{var_name}_{int(p_val)}"] = sub
                 continue
 
-            # تمييز المستويات الرأسية للرياح والدوامية
             if var_name == "hlcy" and "heightAboveGroundLayer" in da.coords:
                 top_m = float(da["heightAboveGroundLayer"].values)
                 if np.isclose(top_m, 3000.0):
@@ -123,18 +118,33 @@ def parse_grib_fields(grib_path):
                 top_m = float(da["heightAboveGroundLayer"].values)
                 if np.isclose(top_m, 6000.0):
                     fields[f"{var_name}_0_6km"] = arr
-            elif var_name == "u10" or (var_name == "u" and "heightAboveGround" in da.coords and np.isclose(float(da["heightAboveGround"].values), 10.0)):
+            elif var_name == "u10" or (
+                var_name == "u"
+                and "heightAboveGround" in da.coords
+                and np.isclose(float(da["heightAboveGround"].values), 10.0)
+            ):
                 fields["u10"] = arr
-            elif var_name == "v10" or (var_name == "v" and "heightAboveGround" in da.coords and np.isclose(float(da["heightAboveGround"].values), 10.0)):
+            elif var_name == "v10" or (
+                var_name == "v"
+                and "heightAboveGround" in da.coords
+                and np.isclose(float(da["heightAboveGround"].values), 10.0)
+            ):
                 fields["v10"] = arr
-            elif var_name == "t2m" or (var_name == "t" and "heightAboveGround" in da.coords and np.isclose(float(da["heightAboveGround"].values), 2.0)):
+            elif var_name == "t2m" or (
+                var_name == "t"
+                and "heightAboveGround" in da.coords
+                and np.isclose(float(da["heightAboveGround"].values), 2.0)
+            ):
                 fields["t2m_k"] = arr
-            elif var_name == "d2m" or (var_name == "dpt" and "heightAboveGround" in da.coords and np.isclose(float(da["heightAboveGround"].values), 2.0)):
+            elif var_name == "d2m" or (
+                var_name == "dpt"
+                and "heightAboveGround" in da.coords
+                and np.isclose(float(da["heightAboveGround"].values), 2.0)
+            ):
                 fields["d2m_k"] = arr
             else:
                 fields[var_name] = arr
 
-    # ترتيب خطوط العرض تصاعدياً إن كانت مقلوبة (من الشمال للجنوب)
     if lats[0] > lats[-1]:
         lats = lats[::-1]
         for k in list(fields.keys()):
@@ -151,24 +161,19 @@ def parse_grib_fields(grib_path):
     gust10 = fields.get("gust", w10)
 
     cape = np.maximum(fields.get("cape", np.zeros_like(t2m_c)), 0.0)
-    # تحويل CIN إلى قيمة موجبة للمقارنة بسهولة (CIN < 50 J/kg)
-    cin_raw = fields.get("cin", np.zeros_like(t2m_c))
-    cin_abs = np.abs(cin_raw)
+    cin_abs = np.abs(fields.get("cin", np.zeros_like(t2m_c)))
 
-    # قص الرياح الفعلي 0-6 كم (من متغير USTM/VSTM أو طبقة 6000-0m أو فرق 500-سطح)
     if "u_0_6km" in fields and "v_0_6km" in fields:
         shear_0_6km = np.hypot(fields["u_0_6km"], fields["v_0_6km"])
     else:
         shear_0_6km = np.hypot(fields["u_500"] - u10, fields["v_500"] - v10)
 
     srh_0_3km = fields.get("srh_0_3km", np.zeros_like(t2m_c))
-    pwat_mm = fields.get("pwat", np.zeros_like(t2m_c))  # في GFS وحدة PWAT هي kg/m^2 = mm
+    pwat_mm = fields.get("pwat", np.zeros_like(t2m_c))
 
-    # تقارب الرياح السطحية
     dx, dy = mpcalc.lat_lon_grid_deltas(lons * units.deg, lats * units.deg)
     conv_10m = (-mpcalc.divergence(u10 * units("m/s"), v10 * units("m/s"), dx=dx, dy=dy)).magnitude * 1e5
 
-    # معدل التناقص الحراري الرأسي الفعلي بين 850 و 500 hPa باستخدام الارتفاع الجهدي الفعلي
     t850 = fields["t_850"] - 273.15
     t500 = fields["t_500"] - 273.15
     dz_km = np.maximum((fields["gh_500"] - fields["gh_850"]) / 1000.0, 3.0)
@@ -222,7 +227,7 @@ def render_map(lons, lats, field, mask, title, cbar_label, cmap, levels, contour
 
 
 def main():
-    os.makedirs("public/maps", exist_ok=True)
+    os.makedirs(OUT_DIR, exist_ok=True)
     now_ast = datetime.now(timezone(timedelta(hours=3)))
     ts_ast = now_ast.strftime("%Y-%m-%d %H:%M UTC+3")
 
@@ -239,7 +244,6 @@ def main():
     lons, lats = d["lons"], d["lats"]
     meta_str = f"GFS 0.25° GRIB2 ({run_info}) | Updated: {ts_ast}"
 
-    # 1) الحمل الحراري النشط مع انخفاض CIN
     mask_cape = (d["cape"] >= THRESHOLDS["cape_active_jkg"]) & (d["cin_abs"] <= THRESHOLDS["cin_max_jkg"])
     render_map(
         lons, lats, d["cape"], mask_cape,
@@ -249,11 +253,10 @@ def main():
         levels=np.linspace(0, 3200, 17),
         contour_val=THRESHOLDS["cape_active_jkg"],
         contour_label="CAPE %g",
-        out_path="public/maps/cape_cin.png",
+        out_path=f"{OUT_DIR}/cape_cin.png",
         meta_str=meta_str,
     )
 
-    # 2) قص الرياح 0-6 كم + دوامية 0-3 كم SRH + CAPE (العواصف الشديدة/المنظمة)
     mask_shear = (
         (d["shear_0_6km"] >= THRESHOLDS["shear_0_6km_ms"])
         & (d["cape"] >= THRESHOLDS["cape_active_jkg"])
@@ -261,31 +264,29 @@ def main():
     )
     render_map(
         lons, lats, d["shear_0_6km"], mask_shear,
-        title=f"0-6 km Bulk Shear (m/s) | Critical: Shear>=20, CAPE>=1000, 0-3km SRH>=150",
+        title="0-6 km Bulk Shear (m/s) | Critical: Shear>=20, CAPE>=1000, 0-3km SRH>=150",
         cbar_label="0-6 km Wind Shear (m/s)",
         cmap="PuBu",
         levels=np.linspace(0, 36, 19),
         contour_val=THRESHOLDS["shear_0_6km_ms"],
         contour_label="Shear %g m/s",
-        out_path="public/maps/shear_storm.png",
+        out_path=f"{OUT_DIR}/shear_storm.png",
         meta_str=meta_str,
     )
 
-    # 3) الماء القابل للتساقط الحقيقي (PWAT) وتقارب الرياح السطحية
     mask_moisture = (d["pwat_mm"] >= THRESHOLDS["pw_heavy_mm"]) & (d["conv_10m"] > 0.0)
     render_map(
         lons, lats, d["pwat_mm"], mask_moisture,
-        title=f"Precipitable Water PWAT (mm) + Surface Convergence > 0",
+        title="Precipitable Water PWAT (mm) + Surface Convergence > 0",
         cbar_label="PWAT (mm)",
         cmap="BuGn",
         levels=np.linspace(5, 65, 13),
         contour_val=THRESHOLDS["pw_heavy_mm"],
         contour_label="PWAT %g mm",
-        out_path="public/maps/pw_moisture.png",
+        out_path=f"{OUT_DIR}/pw_moisture.png",
         meta_str=meta_str,
     )
 
-    # 4) ملاءمة الضباب السطحي (T2m - Td2m <= 2.5°C ورياح 10م <= 4 m/s)
     mask_fog = (d["spread_2m"] <= THRESHOLDS["fog_spread_max_c"]) & (d["w10"] <= THRESHOLDS["fog_wind_max_ms"])
     render_map(
         lons, lats, d["spread_2m"], mask_fog,
@@ -295,11 +296,10 @@ def main():
         levels=np.linspace(0, 20, 11),
         contour_val=THRESHOLDS["fog_spread_max_c"],
         contour_label="Spread %g°C",
-        out_path="public/maps/fog_potential.png",
+        out_path=f"{OUT_DIR}/fog_potential.png",
         meta_str=meta_str,
     )
 
-    # 5) عدم الاستقرار الرأسي/الحملي الفعلي (850-500 hPa Lapse Rate)
     mask_lapse = (d["lapse_850_500"] >= THRESHOLDS["lapse_vertical_ckm"]) & (d["cape"] > 250.0)
     render_map(
         lons, lats, d["lapse_850_500"], mask_lapse,
@@ -309,11 +309,10 @@ def main():
         levels=np.linspace(3, 10, 15),
         contour_val=THRESHOLDS["lapse_vertical_ckm"],
         contour_label="7.0 °C/km",
-        out_path="public/maps/lapse_vertical.png",
+        out_path=f"{OUT_DIR}/lapse_vertical.png",
         meta_str=meta_str,
     )
 
-    # 6) هبات الرياح السطحية / الغبار المثار
     mask_gust = d["gust10"] >= THRESHOLDS["gust_high_ms"]
     render_map(
         lons, lats, d["gust10"], mask_gust,
@@ -323,7 +322,7 @@ def main():
         levels=np.linspace(0, 28, 15),
         contour_val=THRESHOLDS["gust_high_ms"],
         contour_label="Gust %g m/s",
-        out_path="public/maps/wind_gusts.png",
+        out_path=f"{OUT_DIR}/wind_gusts.png",
         meta_str=meta_str,
     )
 
